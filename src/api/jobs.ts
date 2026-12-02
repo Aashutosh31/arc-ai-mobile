@@ -16,6 +16,7 @@ export interface JobSummary {
   trigger: JobTrigger;
   action: {
     type: string;
+    reminderText?: string | null;
     stepCount: number;
     steps: { tool: string }[];
     sourceExecutionId?: string | null;
@@ -30,6 +31,32 @@ export interface JobSummary {
   consecutiveFailures: number;
   createdAt?: string | null;
   updatedAt?: string | null;
+}
+
+export interface JobDraftResult {
+  draft: {
+    title: string;
+    prompt: string;
+    action: {
+      type: string;
+      reminderText: string;
+      stepCount: number;
+      steps: { tool: string; args?: Record<string, unknown> }[];
+      sourceExecutionId?: string | null;
+    };
+    trigger: JobTrigger & { description?: string };
+    riskCeiling: string;
+    nextRunAt: string | null;
+    scope?: { ceiling: string; steps: { tool: string; scope: string; risk: string }[] } | null;
+  };
+  warnings: string[];
+}
+
+export interface JobUpdatePayload {
+  title?: string;
+  trigger?: { type: 'schedule' | 'once'; cron?: string; runAt?: string; timezone: string };
+  notifyOn?: { success: boolean; failure: boolean };
+  workspaceId?: string;
 }
 
 export interface JobEvidence {
@@ -79,13 +106,34 @@ export const jobsApi = {
   create: async (
     payload: {
       workspaceId?: string;
-      sourceExecutionId: string;
+      sourceExecutionId?: string;
       title?: string;
+      prompt?: string;
+      actionType?: 'plan' | 'reminder';
+      reminderText?: string;
       trigger: { type: 'schedule' | 'once'; cron?: string; runAt?: string; timezone: string };
+      steps?: { tool: string; args?: Record<string, unknown> }[];
       notifyOn?: { success: boolean; failure: boolean };
     },
   ): Promise<JobSummary> => {
     const { data } = await http.post<{ job: JobSummary }>('/jobs', payload);
+    return data.job;
+  },
+  draft: async (
+    payload: { workspaceId?: string; prompt: string; timezone?: string },
+  ): Promise<JobDraftResult> => {
+    const { data } = await http.post<JobDraftResult>('/jobs/draft', payload);
+    return data;
+  },
+  update: async (
+    jobId: string,
+    payload: JobUpdatePayload,
+    workspaceId?: string | null,
+  ): Promise<JobSummary> => {
+    const { data } = await http.patch<{ job: JobSummary }>(`/jobs/${jobId}`, {
+      ...payload,
+      workspaceId: workspaceId ?? undefined,
+    });
     return data.job;
   },
   pause: async (jobId: string, workspaceId?: string | null): Promise<JobSummary> => {

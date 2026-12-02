@@ -3,7 +3,7 @@
  * (`server/tools/*.js`). The model invokes these automatically during a
  * conversation; this catalog exists so the app can *show* the user what ARC is
  * able to do and let them try each one. Keep in sync with `server/tools/`
- * (22 tools).
+ * (23 tools).
  */
 export interface ToolCatalogEntry {
   /** Model-facing function name (`schema.function.name`). */
@@ -118,15 +118,22 @@ export const TOOL_CATALOG: ToolCategory[] = [
         name: 'setReminder',
         description: 'Schedule a recurring reminder (cron).',
         params: ['reminderText', 'cronExpression'],
-        guestAllowed: true,
+        guestAllowed: false,
         example: 'Recurring alarm every weekday at 8am',
       },
       {
         name: 'stopReminder',
         description: 'Cancel all of your scheduled reminders.',
         params: [],
-        guestAllowed: true,
+        guestAllowed: false,
         example: 'Stop my active reminders',
+      },
+      {
+        name: 'scheduleJob',
+        description: 'Create a durable scheduled job from plain language; created paused for review.',
+        params: ['title', 'prompt', 'trigger', 'steps'],
+        guestAllowed: false,
+        example: 'Schedule a weather summary every weekday at 8am',
       },
     ],
   },

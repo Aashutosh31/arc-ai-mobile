@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Button, Card, Chip, ThemedText, TextField } from '@/components/ui';
-import { jobsApi, type JobNotification, type JobRun, type JobSummary } from '@/api/jobs';
+import { jobsApi, type JobDraftResult, type JobNotification, type JobRun, type JobSummary } from '@/api/jobs';
 import { SOCKET_EVENTS } from '@/socket/events';
 import { getSocket } from '@/socket/socketClient';
 import { useChatStore } from '@/store/chatStore';
@@ -115,6 +115,21 @@ export function JobsPanel() {
   const [notifySuccess, setNotifySuccess] = useState(true);
   const [notifyFailure, setNotifyFailure] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [showDraftForm, setShowDraftForm] = useState(false);
+  const [draftPrompt, setDraftPrompt] = useState('');
+  const [draft, setDraft] = useState<JobDraftResult['draft'] | null>(null);
+  const [draftWarnings, setDraftWarnings] = useState<string[]>([]);
+  const [drafting, setDrafting] = useState(false);
+  const [draftCreating, setDraftCreating] = useState(false);
+  const [editJobId, setEditJobId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editMode, setEditMode] = useState<'schedule' | 'once'>('schedule');
+  const [editCron, setEditCron] = useState(PRESETS[0].cron);
+  const [editRunAt, setEditRunAt] = useState(defaultOnce);
+  const [editTimezone, setEditTimezone] = useState(defaultTimezone);
+  const [editNotifySuccess, setEditNotifySuccess] = useState(true);
+  const [editNotifyFailure, setEditNotifyFailure] = useState(true);
+  const [editing, setEditing] = useState(false);
 
   const planOptions = useMemo(
     () => plans.filter((plan) => plan && plan.executionId && (plan.stepCount === undefined || plan.stepCount > 0)),
@@ -300,6 +315,135 @@ export function JobsPanel() {
     }
   };
 
+  const toggleDraftForm = () => {
+    setShowDraftForm((value) => !value);
+    setError(null);
+    if (showDraftForm) {
+      setDraft(null);
+      setDraftWarnings([]);
+    }
+  };
+
+  const previewDraft = async () => {
+    setError(null);
+    setDraft(null);
+    setDraftWarnings([]);
+    if (!draftPrompt.trim()) {
+      setError('Describe the job you want to schedule.');
+      return;
+    }
+    setDrafting(true);
+    try {
+      const data = await jobsApi.draft({
+        workspaceId: activeWorkspaceId ?? undefined,
+        prompt: draftPrompt.trim(),
+        timezone,
+      });
+      setDraft(data.draft ?? null);
+      setDraftWarnings(Array.isArray(data.warnings) ? data.warnings : []);
+    } catch (err) {
+      setError((err as Error).message || 'Could not build that job draft.');
+    } finally {
+      setDrafting(false);
+    }
+  };
+
+  const confirmDraft = async () => {
+    if (!draft) return;
+    setDraftCreating(true);
+    setError(null);
+    try {
+      await jobsApi.create({
+        workspaceId: activeWorkspaceId ?? undefined,
+        title: draft.title,
+        prompt: draft.prompt,
+        trigger: {
+          type: draft.trigger.type === 'once' ? 'once' : 'schedule',
+          ...(draft.trigger.type === 'once'
+            ? { runAt: draft.trigger.runAt ?? new Date(Date.now() + 60 * 60 * 1000).toISOString() }
+            : { cron: draft.trigger.cron ?? '0 9 * * *' }),
+          timezone: draft.trigger.timezone ?? timezone,
+        },
+        steps: draft.action.type === 'plan' ? (draft.action.steps ?? []) : [],
+        actionType: draft.action.type === 'reminder' ? 'reminder' : 'plan',
+        reminderText: draft.action.reminderText ?? draft.prompt,
+        notifyOn: { success: true, failure: true },
+      });
+      setDraft(null);
+      setDraftWarnings([]);
+      setDraftPrompt('');
+      setShowDraftForm(false);
+      setNotice({
+        jobId: '',
+        runId: '',
+        title: 'Scheduled job created',
+        status: 'SUCCEEDED',
+        summary: 'It will run inside its read/reversible permission scope.',
+        error: null,
+        executionId: null,
+        occurredAt: new Date().toISOString(),
+      });
+      await load();
+    } catch (err) {
+      setError((err as Error).message || 'Could not create the scheduled job.');
+    } finally {
+      setDraftCreating(false);
+    }
+  };
+
+  const startEdit = (job: JobSummary) => {
+    setEditJobId(job.jobId);
+    setEditTitle(job.title);
+    setEditMode(job.trigger.type === 'once' ? 'once' : 'schedule');
+    setEditCron(job.trigger.cron ?? PRESETS[0].cron);
+    setEditRunAt(job.trigger.runAt ?? defaultOnce());
+    setEditTimezone(job.trigger.timezone);
+    setEditNotifySuccess(job.notifyOn.success !== false);
+    setEditNotifyFailure(job.notifyOn.failure !== false);
+    setError(null);
+  };
+
+  const submitEdit = async () => {
+    const job = jobs.find((j) => j.jobId === editJobId);
+    if (!job) return;
+    setError(null);
+    if (editMode === 'once') {
+      const parsed = new Date(editRunAt);
+      if (!Number.isFinite(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+        setError('Enter a future date/time for a one-time job.');
+        return;
+      }
+    }
+    setBusyId(job.jobId);
+    setEditing(true);
+    try {
+      await jobsApi.update(job.jobId, {
+        title: editTitle.trim() || job.title,
+        trigger: editMode === 'once'
+          ? { type: 'once', runAt: new Date(editRunAt).toISOString(), timezone: editTimezone }
+          : { type: 'schedule', cron: editCron.trim(), timezone: editTimezone },
+        notifyOn: { success: editNotifySuccess, failure: editNotifyFailure },
+      }, activeWorkspaceId);
+      setEditJobId(null);
+      setNotice({
+        jobId: '',
+        runId: '',
+        title: 'Scheduled job updated',
+        status: 'SUCCEEDED',
+        summary: 'Title, trigger, and notifications were updated.',
+        error: null,
+        executionId: null,
+        occurredAt: new Date().toISOString(),
+      });
+      await load();
+    } catch (err) {
+      setError((err as Error).message || 'Could not update the scheduled job.');
+    } finally {
+      setBusyId(null);
+      setEditing(false);
+    }
+  };
+
   const activeCount = jobs.filter((job) => job.status === 'ACTIVE').length;
 
   return (
@@ -350,7 +494,8 @@ export function JobsPanel() {
 
           {!jobs.length ? (
             <ThemedText variant="caption" color={theme.foregroundMuted}>
-              No scheduled jobs yet. Run a multi-step task, then schedule that plan here.
+              No scheduled jobs yet. Describe one below, or run a multi-step task and schedule its
+              plan here.
             </ThemedText>
           ) : null}
 
@@ -368,6 +513,15 @@ export function JobsPanel() {
                       {job.trigger.description} · next {formatWhen(job.nextRunAt)}
                       {job.lastRunStatus ? ` · last ${job.lastRunStatus.toLowerCase()}` : ''}
                     </ThemedText>
+                    {job.action.type === 'reminder' ? (
+                      <ThemedText variant="caption" color={theme.foregroundMuted} numberOfLines={1}>
+                        Reminder · {job.action.reminderText ?? job.title}
+                      </ThemedText>
+                    ) : (
+                      <ThemedText variant="caption" color={theme.foregroundMuted} numberOfLines={1}>
+                        Plan · {job.action.stepCount} step{job.action.stepCount === 1 ? '' : 's'}
+                      </ThemedText>
+                    )}
                     {job.lastError ? (
                       <ThemedText variant="caption" color={theme.destructive} numberOfLines={2}>
                         {job.lastError}
@@ -395,6 +549,9 @@ export function JobsPanel() {
                     />
                   ) : null}
                   <MiniButton label={runs ? 'Hide history' : 'History'} disabled={busy} onPress={() => void toggleRuns(job)} />
+                  {job.status !== 'CANCELLED' && job.status !== 'COMPLETED' && job.jobId !== editJobId ? (
+                    <MiniButton label="Edit" disabled={busy || editing} onPress={() => startEdit(job)} />
+                  ) : null}
                   {job.status !== 'CANCELLED' && job.status !== 'COMPLETED' ? (
                     confirmCancelId === job.jobId ? (
                       <MiniButton label="Confirm cancel" tone="destructive" disabled={busy} onPress={() => void handleAction(job, 'cancel')} />
@@ -553,6 +710,127 @@ export function JobsPanel() {
               <Button label={creating ? 'Scheduling…' : 'Schedule job'} onPress={() => void submit()} loading={creating} />
             </View>
           ) : null}
+
+          <MiniButton label={showDraftForm ? 'Cancel draft' : 'Describe a job'} onPress={toggleDraftForm} />
+
+          {showDraftForm && (
+            <View style={[styles.form, { borderColor: theme.border }]}>
+              <TextField
+                labelText="Describe the job"
+                placeholder="e.g. Summarize my calendar every weekday at 9am"
+                value={draftPrompt}
+                onChangeText={setDraftPrompt}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <TextField
+                labelText="Timezone"
+                placeholder="UTC"
+                value={timezone}
+                onChangeText={setTimezone}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <Button label={drafting ? 'Drafting…' : 'Preview'} onPress={() => void previewDraft()} loading={drafting} />
+            </View>
+          )}
+
+          {draft && (
+            <View style={[styles.form, { borderColor: theme.border }]}>
+              <ThemedText variant="label">Draft</ThemedText>
+              <ThemedText variant="caption" color={theme.foregroundMuted} numberOfLines={2}>
+                {draft.title} — {draft.action.type === 'reminder' ? 'Reminder' : 'Scheduled job'}
+              </ThemedText>
+              <ThemedText variant="caption" color={theme.foregroundMuted} numberOfLines={1}>
+                {draft.trigger.description ?? draft.trigger.cron ?? draft.trigger.runAt ?? '—'}
+              </ThemedText>
+              <ThemedText variant="caption" color={theme.foregroundMuted} numberOfLines={3}>
+                {draft.prompt ?? ''}
+              </ThemedText>
+              {draft.action.type === 'plan' && draft.action.steps.length ? (
+                <ThemedText variant="caption" color={theme.foregroundMuted} numberOfLines={1}>
+                  Steps: {draft.action.steps.map((s) => s.tool).join(', ')}
+                </ThemedText>
+              ) : null}
+              {draftWarnings.length ? (
+                <ThemedText variant="caption" color={theme.warning} numberOfLines={4}>
+                  Warning: {draftWarnings.join(' ')}
+                </ThemedText>
+              ) : null}
+              <View style={styles.toggles}>
+                <MiniButton label="Cancel" disabled={draftCreating} onPress={() => { setDraft(null); setShowDraftForm(false); }} />
+                <MiniButton label="Create job" tone="primary" disabled={draftCreating} onPress={() => void confirmDraft()} />
+              </View>
+            </View>
+          )}
+
+          {editJobId && (
+            <View style={[styles.form, { borderColor: theme.border }]}>
+              <ThemedText variant="label">Edit job</ThemedText>
+              <TextField
+                labelText="Title"
+                placeholder="Scheduled job title"
+                value={editTitle}
+                onChangeText={setEditTitle}
+                maxLength={140}
+              />
+              <View style={styles.chips}>
+                <Chip label="Recurring" active={editMode === 'schedule'} onPress={() => setEditMode('schedule')} />
+                <Chip label="Once" active={editMode === 'once'} onPress={() => setEditMode('once')} />
+              </View>
+              {editMode === 'schedule' ? (
+                <>
+                  <TextField
+                    labelText="Cron"
+                    placeholder="0 9 * * *"
+                    value={editCron}
+                    onChangeText={setEditCron}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </>
+              ) : (
+                <TextField
+                  labelText="Run at (ISO)"
+                  placeholder="2026-01-01T09:00:00Z"
+                  value={editRunAt}
+                  onChangeText={setEditRunAt}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+              )}
+              <TextField
+                labelText="Timezone"
+                placeholder="UTC"
+                value={editTimezone}
+                onChangeText={setEditTimezone}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <View style={styles.toggles}>
+                <Pressable style={styles.toggle} onPress={() => setEditNotifySuccess((v) => !v)}>
+                  <Ionicons
+                    name={editNotifySuccess ? 'checkbox' : 'square-outline'}
+                    size={18}
+                    color={editNotifySuccess ? theme.primary : theme.foregroundMuted}
+                  />
+                  <ThemedText variant="caption">Notify on success</ThemedText>
+                </Pressable>
+                <Pressable style={styles.toggle} onPress={() => setEditNotifyFailure((v) => !v)}>
+                  <Ionicons
+                    name={editNotifyFailure ? 'checkbox' : 'square-outline'}
+                    size={18}
+                    color={editNotifyFailure ? theme.primary : theme.foregroundMuted}
+                  />
+                  <ThemedText variant="caption">Notify on failure</ThemedText>
+                </Pressable>
+              </View>
+              <View style={styles.toggles}>
+                <MiniButton label="Cancel" disabled={editing} onPress={() => setEditJobId(null)} />
+                <MiniButton label="Update job" tone="primary" disabled={editing} onPress={() => void submitEdit()} />
+              </View>
+            </View>
+          )}
 
           {error ? (
             <ThemedText variant="caption" color={theme.destructive} numberOfLines={4}>
